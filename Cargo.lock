@@ -1522,6 +1522,7 @@ version = "5.0.0-alpha.2"
 dependencies = [
  "bytes",
  "crossbeam-channel",
+ "shaq",
  "solana-clock",
  "solana-entry",
  "solana-hash",
