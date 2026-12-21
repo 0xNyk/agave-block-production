@@ -2761,6 +2761,92 @@ const SHAKE256_RATE: u64 = 136;
 /// Maximum SHAKE256 XOF output length in bytes (64 KiB).
 const SHAKE256_MAX_OUTPUT_LEN: u64 = 65_536;
 
+/// FIPS 202 SHAKE256 sponge backed directly by \`::keccak::f1600\`.
+/// Uses lazy squeezing so small outputs (such as 16 B to 64 B in SLH-DSA / ML-DSA / MAYO-2)
+/// execute exactly one permutation instead of two (avoiding sha3 0.10's eager next-block prefetch).
+struct Shake256Sponge {
+    state: [u64; 25],
+    pos: usize,
+}
+
+impl Shake256Sponge {
+    const RATE: usize = SHAKE256_RATE as usize; // 136 bytes = 17 u64 lanes
+
+    #[inline]
+    fn new() -> Self {
+        Self {
+            state: [0u64; 25],
+            pos: 0,
+        }
+    }
+
+    #[inline]
+    fn absorb(&mut self, mut input: &[u8]) {
+        while !input.is_empty() {
+            if self.pos == 0 && input.len() >= Self::RATE {
+                let (block, rest) = input.split_at(Self::RATE);
+                for (lane, chunk) in self.state[..17].iter_mut().zip(block.chunks_exact(8)) {
+                    *lane ^= u64::from_le_bytes(chunk.try_into().unwrap());
+                }
+                ::keccak::f1600(&mut self.state);
+                input = rest;
+            } else {
+                let take = (Self::RATE - self.pos).min(input.len());
+                let (mut head, rest) = input.split_at(take);
+                // Align to 8-byte lane boundary first if needed.
+                while !head.is_empty() && (self.pos & 7) != 0 {
+                    self.state[self.pos >> 3] ^= (head[0] as u64) << ((self.pos & 7) << 3);
+                    self.pos += 1;
+                    head = &head[1..];
+                }
+                // XOR full 8-byte lanes directly.
+                let mut chunks = head.chunks_exact(8);
+                for chunk in &mut chunks {
+                    self.state[self.pos >> 3] ^= u64::from_le_bytes(chunk.try_into().unwrap());
+                    self.pos += 8;
+                }
+                // Trailing 0..7 bytes.
+                for &b in chunks.remainder() {
+                    self.state[self.pos >> 3] ^= (b as u64) << ((self.pos & 7) << 3);
+                    self.pos += 1;
+                }
+                if self.pos == Self::RATE {
+                    ::keccak::f1600(&mut self.state);
+                    self.pos = 0;
+                }
+                input = rest;
+            }
+        }
+    }
+
+    #[inline]
+    fn finalize_and_squeeze(mut self, out: &mut [MaybeUninit<u8>]) {
+        if out.is_empty() {
+            return;
+        }
+        // FIPS 202 SHAKE256 domain separation suffix (0x1f) and multi-rate pad10*1 high bit (0x80).
+        self.state[self.pos >> 3] ^= 0x1fu64 << ((self.pos & 7) << 3);
+        self.state[(Self::RATE - 1) >> 3] ^= 0x80u64 << (((Self::RATE - 1) & 7) << 3);
+
+        let mut offset = 0usize;
+        let mut block = [0u8; Self::RATE];
+        while offset < out.len() {
+            ::keccak::f1600(&mut self.state);
+            let n = (out.len() - offset).min(Self::RATE);
+            let full_lanes = n >> 3;
+            for (i, &lane) in self.state[..full_lanes].iter().enumerate() {
+                block[i * 8..(i + 1) * 8].copy_from_slice(&lane.to_le_bytes());
+            }
+            if n & 7 != 0 {
+                let tail = self.state[full_lanes].to_le_bytes();
+                block[full_lanes * 8..n].copy_from_slice(&tail[..(n & 7)]);
+            }
+            out[offset..offset + n].write_copy_of_slice(&block[..n]);
+            offset += n;
+        }
+    }
+}
+
 /// SHAKE256 XOF Syscall (SIMD-0788)
 pub struct SyscallShake256 {}
 impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallShake256 {
@@ -2773,8 +2859,6 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallShake256 {
         out_len: u64,
         _arg5: u64,
     ) -> Result<u64, Error> {
-        use sha3::digest::{ExtendableOutput, Update, XofReader};
-
         let compute_budget = invoke_context.get_compute_budget();
         let compute_cost = invoke_context.get_execution_cost();
         let sha256_base_cost = compute_cost.sha256_base_cost;
@@ -2815,7 +2899,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallShake256 {
 
         // 5. Input slice translation, per-slice metering, and absorption.
         let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
-        let mut hasher = sha3::Shake256::default();
+        let mut sponge = Shake256Sponge::new();
         if vals_len > 0 {
             let vals = translate_slice::<VmSlice<u8>>(memory_mapping, vals_addr, vals_len, abi)?;
 
@@ -2830,7 +2914,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallShake256 {
                     .transaction_context
                     .compute_meter
                     .consume_checked(cost)?;
-                hasher.update(bytes);
+                sponge.absorb(bytes);
             }
         }
 
@@ -2852,15 +2936,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallShake256 {
                 abi,
                 let out: (&mut [MaybeUninit<u8>]) = map(out_addr, out_len)?;
             );
-            let mut reader = hasher.finalize_xof();
-            let mut chunk = [0u8; SHAKE256_RATE as usize];
-            let mut offset = 0usize;
-            while offset < out.len() {
-                let n = (out.len() - offset).min(chunk.len());
-                reader.read(&mut chunk[..n]);
-                out[offset..offset + n].write_copy_of_slice(&chunk[..n]);
-                offset += n;
-            }
+            sponge.finalize_and_squeeze(out);
         }
 
         // 8. Return 0 on success.
@@ -9446,34 +9522,222 @@ mod tests {
     }
 
 
-    #[test]
-    fn test_syscall_shake256() {
+    fn shake256_expected_cu(slice_lens: &[u64], out_len: u64) -> u64 {
+        let mut cu = 85u64;
+        for &len in slice_lens {
+            cu = cu.saturating_add(10u64.max(len / 2));
+        }
+        let extra_squeeze_blocks = out_len.saturating_sub(1) / SHAKE256_RATE;
+        cu.saturating_add(extra_squeeze_blocks * 130 + out_len / 8)
+    }
+
+    fn decode_hex(hex: &str) -> Vec<u8> {
+        assert_eq!(hex.len() % 2, 0);
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn run_shake256_slices(
+        slices: &[&[u8]],
+        out_len: usize,
+        initial_cu: u64,
+    ) -> Result<(Vec<u8>, u64), Error> {
         let config = Config::default();
         prepare_mockup!(invoke_context, program_id, bpf_loader::id());
 
-        let bytes1 = b"Gaggablaghblagh!";
-        let bytes2 = b"flurbos";
+        let mut mock_slices = Vec::with_capacity(slices.len());
+        let mut regions = Vec::with_capacity(slices.len() + 2);
+        let ro_va = 0x100000000u64;
+        let rw_va = 0x200000000u64;
+        let mut out_buf = vec![0xCCu8; out_len];
 
-        let mock_slice1 = MockSlice {
-            vm_addr: 0x300000000,
-            len: bytes1.len(),
+        for (i, s) in slices.iter().enumerate() {
+            let va = 0x300000000u64 + (i as u64) * 0x100000;
+            mock_slices.push(MockSlice {
+                vm_addr: va,
+                len: s.len(),
+            });
+            if !s.is_empty() {
+                regions.push(MemoryRegion::new(&raw const **s, va));
+            }
+        }
+        if !mock_slices.is_empty() {
+            regions.push(MemoryRegion::new(bytes_of_slice(&mock_slices), ro_va));
+        }
+        if !out_buf.is_empty() {
+            regions.push(MemoryRegion::new(bytes_of_slice_mut(&mut out_buf), rw_va));
+        }
+
+        let memory_mapping = unsafe {
+            MemoryMapping::from_regions(regions, &config, SBPFVersion::V3).unwrap()
         };
-        let mock_slice2 = MockSlice {
-            vm_addr: 0x400000000,
-            len: bytes2.len(),
-        };
-        let bytes_to_hash = [mock_slice1, mock_slice2];
-        let mut out_buf = [0u8; 64];
-        let ro_len = bytes_to_hash.len() as u64;
-        let ro_va = 0x100000000;
-        let rw_va = 0x200000000;
+        invoke_context
+            .memory_contexts
+            .mock_set_mapping_abi_v1(memory_mapping);
+        invoke_context.mock_set_remaining(initial_cu);
+
+        SyscallShake256::rust(
+            &mut invoke_context,
+            if mock_slices.is_empty() {
+                0xdead_beef
+            } else {
+                ro_va
+            },
+            mock_slices.len() as u64,
+            if out_buf.is_empty() {
+                0xdead_beef
+            } else {
+                rw_va
+            },
+            out_len as u64,
+            0,
+        )?;
+        Ok((out_buf, invoke_context.get_remaining()))
+    }
+
+    #[test]
+    fn test_syscall_shake256_nist_fips202_kats() {
+        // Official NIST FIPS 202 SHAKE256 Known-Answer Tests (cross-checked against OpenSSL).
+        let kat_cases: &[(&[u8], usize, &str)] = &[
+            (
+                b"",
+                32,
+                "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762f",
+            ),
+            (
+                b"",
+                64,
+                "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762fd75dc4ddd8c0f200cb05019d67b592f6fc821c49479ab48640292eacb3b7c4be",
+            ),
+            (
+                b"abc",
+                32,
+                "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739",
+            ),
+            (
+                b"abc",
+                64,
+                "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739d5a15bef186a5386c75744c0527e1faa9f8726e462a12a4feb06bd8801e751e4",
+            ),
+        ];
+
+        for &(msg, out_len, expected_hex) in kat_cases {
+            let cu = shake256_expected_cu(&[msg.len() as u64], out_len as u64);
+            let (out, rem) = run_shake256_slices(&[msg], out_len, cu).unwrap();
+            assert_eq!(rem, 0);
+            assert_eq!(out, decode_hex(expected_hex));
+        }
+
+        // Exact rate boundary inputs: 135 B, 136 B, 137 B, 272 B.
+        let b135 = vec![0xa5u8; 135];
+        let b136 = vec![0xa5u8; 136];
+        let b137 = vec![0xa5u8; 137];
+        let mut b272: Vec<u8> = (0u8..=255u8).collect();
+        b272.extend(0u8..16u8);
+
+        let boundary_cases: &[(&[u8], usize, &str)] = &[
+            (
+                &b135,
+                32,
+                "8194ee77ae513cf3cf2487538a58bf432b8a55938843b459734d8e2cbcf11ffa",
+            ),
+            (
+                &b136,
+                32,
+                "c6958b1e28e55ee1d67b1a792ed602dde6dc516de56fe5bb083019e4938ab7de",
+            ),
+            (
+                &b137,
+                32,
+                "f6e5dc08b231605e7e62758d296c11e66e9085499f9768d3242634092fbe0cf3",
+            ),
+            (
+                &b272,
+                64,
+                "8379a36d10791291fbc946794bf8009519fd0b2ff6c0bd99a2b014e8422abef08de0d667db69fa4203fd37232cbb5c7980a795ea6795025551995d904cb24eab",
+            ),
+        ];
+        for &(msg, out_len, expected_hex) in boundary_cases {
+            let cu = shake256_expected_cu(&[msg.len() as u64], out_len as u64);
+            let (out, rem) = run_shake256_slices(&[msg], out_len, cu).unwrap();
+            assert_eq!(rem, 0);
+            assert_eq!(out, decode_hex(expected_hex));
+        }
+
+        // Exact squeeze rate boundaries: 136 B (0 extra blocks) vs 137 B (1 extra block).
+        let (out136, rem136) = run_shake256_slices(&[], 136, shake256_expected_cu(&[], 136)).unwrap();
+        assert_eq!(rem136, 0);
+        assert_eq!(&out136[128..136], &decode_hex("f3d122109e3b1fdd")[..]);
+
+        let (out137, rem137) = run_shake256_slices(&[], 137, shake256_expected_cu(&[], 137)).unwrap();
+        assert_eq!(rem137, 0);
+        assert_eq!(&out137[..136], &out136[..]);
+        assert_eq!(&out137[129..137], &decode_hex("d122109e3b1fdd94")[..]);
+
+        // Multi-block XOF outputs: 512 B and max 65,536 B verified via SHA-256 against OpenSSL.
+        let (out512, rem512) = run_shake256_slices(&[], 512, shake256_expected_cu(&[], 512)).unwrap();
+        assert_eq!(rem512, 0);
+        assert_eq!(
+            solana_sha256_hasher::hash(&out512).to_bytes(),
+            decode_hex("d018698fef76d90be13ccff752556ac41ebe9152d0820b6a49da74a5e63e0e02").as_slice()
+        );
+
+        let max_len = SHAKE256_MAX_OUTPUT_LEN as usize;
+        let (out_max, rem_max) =
+            run_shake256_slices(&[], max_len, shake256_expected_cu(&[], max_len as u64)).unwrap();
+        assert_eq!(rem_max, 0);
+        assert_eq!(
+            solana_sha256_hasher::hash(&out_max).to_bytes(),
+            decode_hex("94307fe5cf043376f588720ddd10ff39de614bd21c01d78f4c658134684d6d3d").as_slice()
+        );
+    }
+
+    #[test]
+    fn test_syscall_shake256_multi_slice_equivalence() {
+        let data: Vec<u8> = (0..1000u32).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
+        let (ref_out, _) =
+            run_shake256_slices(&[&data], 256, shake256_expected_cu(&[1000], 256)).unwrap();
+
+        // Split into 2, 10, 100 slices plus empty interior slices.
+        for chunks in [2usize, 10, 100] {
+            let step = data.len() / chunks;
+            let mut slices: Vec<&[u8]> = Vec::new();
+            for i in 0..chunks {
+                if i % 3 == 0 {
+                    slices.push(&[]);
+                }
+                slices.push(&data[i * step..(i + 1) * step]);
+            }
+            let lens: Vec<u64> = slices.iter().map(|s| s.len() as u64).collect();
+            let cu = shake256_expected_cu(&lens, 256);
+            let (out, rem) = run_shake256_slices(&slices, 256, cu).unwrap();
+            assert_eq!(rem, 0);
+            assert_eq!(out, ref_out);
+        }
+
+        // Max slices boundary (20,000 slices of 1 byte each) using a single contiguous data region.
+        let config = Config::default();
+        prepare_mockup!(invoke_context, program_id, bpf_loader::id());
+        let max_slices = invoke_context.get_compute_budget().sha256_max_slices as usize;
+        let payload: Vec<u8> = (0..max_slices).map(|i| (i & 0xff) as u8).collect();
+        let data_va = 0x300000000u64;
+        let mock_slices: Vec<MockSlice> = (0..max_slices)
+            .map(|i| MockSlice {
+                vm_addr: data_va + i as u64,
+                len: 1,
+            })
+            .collect();
+        let mut out_buf = [0u8; 32];
+        let ro_va = 0x100000000u64;
+        let rw_va = 0x200000000u64;
         let memory_mapping = unsafe {
             MemoryMapping::from_regions(
                 vec![
-                    MemoryRegion::new(bytes_of_slice(&bytes_to_hash), ro_va),
+                    MemoryRegion::new(bytes_of_slice(&mock_slices), ro_va),
                     MemoryRegion::new(bytes_of_slice_mut(&mut out_buf), rw_va),
-                    MemoryRegion::new(&raw const *bytes1.as_slice(), bytes_to_hash[0].vm_addr),
-                    MemoryRegion::new(&raw const *bytes2.as_slice(), bytes_to_hash[1].vm_addr),
+                    MemoryRegion::new(&raw const *payload.as_slice(), data_va),
                 ],
                 &config,
                 SBPFVersion::V3,
@@ -9483,35 +9747,734 @@ mod tests {
         invoke_context
             .memory_contexts
             .mock_set_mapping_abi_v1(memory_mapping);
-        // 85 base + 10 slice1 + 10 slice2 + 64/8 write = 113 CU
-        invoke_context.mock_set_remaining(113);
-
-        let result =
-            SyscallShake256::rust(&mut invoke_context, ro_va, ro_len, rw_va, 64, 0);
-        result.unwrap();
-        assert_eq!(invoke_context.get_remaining(), 0);
-
-        // Verify against sha3::Shake256 reference
-        use sha3::digest::{ExtendableOutput, Update, XofReader};
-        let mut expected = [0u8; 64];
-        let mut hasher = sha3::Shake256::default();
-        hasher.update(bytes1);
-        hasher.update(bytes2);
-        hasher.finalize_xof().read(&mut expected);
-        assert_eq!(out_buf, expected);
-
-        // Exceeding SHAKE256_MAX_OUTPUT_LEN aborts with InvalidLength
-        let result = SyscallShake256::rust(
+        let expected_cu = 85 + (max_slices as u64) * 10 + 4;
+        invoke_context.mock_set_remaining(expected_cu);
+        SyscallShake256::rust(
             &mut invoke_context,
             ro_va,
-            ro_len,
+            max_slices as u64,
+            rw_va,
+            32,
+            0,
+        )
+        .unwrap();
+        assert_eq!(invoke_context.get_remaining(), 0);
+
+        use sha3::digest::{ExtendableOutput, Update, XofReader};
+        let mut expected = [0u8; 32];
+        let mut hasher = sha3::Shake256::default();
+        hasher.update(&payload);
+        hasher.finalize_xof().read(&mut expected);
+        assert_eq!(out_buf, expected);
+    }
+
+    #[test]
+    fn test_syscall_shake256_edge_cases_and_bounds() {
+        // vals_len == 0 with unmapped vals_addr: 85 + 0 + 4 = 89 CU.
+        let (out_zero_slices, rem) = run_shake256_slices(&[], 32, 89).unwrap();
+        assert_eq!(rem, 0);
+        assert_eq!(
+            out_zero_slices,
+            decode_hex("46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762f")
+        );
+
+        // vals_len == 1 with empty slice and unmapped val.addr: 85 + 10 + 4 = 99 CU.
+        let config = Config::default();
+        prepare_mockup!(invoke_context, program_id, bpf_loader::id());
+        let empty_desc = [MockSlice {
+            vm_addr: 0xdead_beef,
+            len: 0,
+        }];
+        let mut out_buf = [0u8; 32];
+        let ro_va = 0x100000000u64;
+        let rw_va = 0x200000000u64;
+        let memory_mapping = unsafe {
+            MemoryMapping::from_regions(
+                vec![
+                    MemoryRegion::new(bytes_of_slice(&empty_desc), ro_va),
+                    MemoryRegion::new(bytes_of_slice_mut(&mut out_buf), rw_va),
+                ],
+                &config,
+                SBPFVersion::V3,
+            )
+            .unwrap()
+        };
+        invoke_context
+            .memory_contexts
+            .mock_set_mapping_abi_v1(memory_mapping);
+        invoke_context.mock_set_remaining(99);
+        SyscallShake256::rust(&mut invoke_context, ro_va, 1, rw_va, 32, 0).unwrap();
+        assert_eq!(invoke_context.get_remaining(), 0);
+        assert_eq!(out_buf.as_slice(), out_zero_slices.as_slice());
+
+        // out_len == 0 with unmapped out_addr: charges absorb cost only.
+        let (out_empty, rem) = run_shake256_slices(&[b"abc"], 0, 95).unwrap();
+        assert_eq!(rem, 0);
+        assert!(out_empty.is_empty());
+
+        // Variable output lengths across rate boundaries.
+        for out_len in [1usize, 32, 64, 136, 137, 256, 272, 273, 512, 1024] {
+            let cu = shake256_expected_cu(&[3], out_len as u64);
+            let (out, rem) = run_shake256_slices(&[b"abc"], out_len, cu).unwrap();
+            assert_eq!(rem, 0);
+            assert_eq!(out.len(), out_len);
+        }
+
+        // out_len == SHAKE256_MAX_OUTPUT_LEN + 1 fails with InvalidLength before charging CU.
+        invoke_context.mock_set_remaining(500);
+        let err = SyscallShake256::rust(
+            &mut invoke_context,
+            ro_va,
+            1,
             rw_va,
             SHAKE256_MAX_OUTPUT_LEN + 1,
             0,
-        );
+        )
+        .unwrap_err();
         assert_eq!(
-            result.unwrap_err().downcast_ref::<SyscallError>().unwrap(),
+            err.downcast_ref::<SyscallError>().unwrap(),
             &SyscallError::InvalidLength
+        );
+        assert_eq!(invoke_context.get_remaining(), 500);
+
+        // vals_len == max_slices + 1 fails with TooManySlices before charging CU.
+        let max_slices = invoke_context.get_compute_budget().sha256_max_slices;
+        let err = SyscallShake256::rust(
+            &mut invoke_context,
+            ro_va,
+            max_slices + 1,
+            rw_va,
+            32,
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<SyscallError>().unwrap(),
+            &SyscallError::TooManySlices
+        );
+        assert_eq!(invoke_context.get_remaining(), 500);
+    }
+
+    #[test]
+    fn test_syscall_shake256_overlapping_input_output() {
+        let initial: Vec<u8> = (0..128u8).collect();
+        let (expected_64, _) = run_shake256_slices(&[&initial[..64]], 64, 500).unwrap();
+        let (expected_96, _) = run_shake256_slices(&[&initial[..64]], 96, 500).unwrap();
+
+        // Case 1: Exact in-place overlap (out == input).
+        {
+            let config = Config::default();
+            prepare_mockup!(invoke_context, program_id, bpf_loader::id());
+            let mut buf = initial.clone();
+            let rw_va = 0x200000000u64;
+            let ro_va = 0x100000000u64;
+            let slices = [MockSlice {
+                vm_addr: rw_va,
+                len: 64,
+            }];
+            let memory_mapping = unsafe {
+                MemoryMapping::from_regions(
+                    vec![
+                        MemoryRegion::new(bytes_of_slice(&slices), ro_va),
+                        MemoryRegion::new(bytes_of_slice_mut(&mut buf), rw_va),
+                    ],
+                    &config,
+                    SBPFVersion::V3,
+                )
+                .unwrap()
+            };
+            invoke_context
+                .memory_contexts
+                .mock_set_mapping_abi_v1(memory_mapping);
+            invoke_context.mock_set_remaining(500);
+            SyscallShake256::rust(&mut invoke_context, ro_va, 1, rw_va, 64, 0).unwrap();
+            assert_eq!(&buf[..64], expected_64.as_slice());
+            assert_eq!(&buf[64..], &initial[64..]);
+        }
+
+        // Case 2: Partial overlap where out starts inside input and extends beyond it.
+        {
+            let config = Config::default();
+            prepare_mockup!(invoke_context, program_id, bpf_loader::id());
+            let mut buf = initial.clone();
+            let rw_va = 0x200000000u64;
+            let ro_va = 0x100000000u64;
+            let slices = [MockSlice {
+                vm_addr: rw_va,
+                len: 64,
+            }];
+            let memory_mapping = unsafe {
+                MemoryMapping::from_regions(
+                    vec![
+                        MemoryRegion::new(bytes_of_slice(&slices), ro_va),
+                        MemoryRegion::new(bytes_of_slice_mut(&mut buf), rw_va),
+                    ],
+                    &config,
+                    SBPFVersion::V3,
+                )
+                .unwrap()
+            };
+            invoke_context
+                .memory_contexts
+                .mock_set_mapping_abi_v1(memory_mapping);
+            invoke_context.mock_set_remaining(500);
+            SyscallShake256::rust(&mut invoke_context, ro_va, 1, rw_va + 16, 96, 0).unwrap();
+            assert_eq!(&buf[..16], &initial[..16]);
+            assert_eq!(&buf[16..112], expected_96.as_slice());
+            assert_eq!(&buf[112..], &initial[112..]);
+        }
+    }
+
+    #[test]
+    fn test_syscall_shake256_alignment_and_memory_errors() {
+        let config = Config::default();
+
+        // Unaligned vals_addr (+1 byte) fails under ABI::V1 and succeeds under ABI::V0.
+        let payload = b"alignment-test";
+        let mut raw_descs = vec![0u8; 1 + std::mem::size_of::<MockSlice>()];
+        let desc = MockSlice {
+            vm_addr: 0x300000001, // odd 1-byte aligned input pointer
+            len: payload.len(),
+        };
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                &desc as *const MockSlice as *const u8,
+                raw_descs.as_mut_ptr().add(1),
+                std::mem::size_of::<MockSlice>(),
+            );
+        }
+        let mut input_padded = vec![0u8; 1 + payload.len()];
+        input_padded[1..].copy_from_slice(payload);
+        let mut out_padded = vec![0u8; 1 + 32];
+
+        // ABI::V1 rejects unaligned vals_addr (+1).
+        {
+            prepare_mockup!(invoke_context, program_id, bpf_loader::id());
+            let memory_mapping = unsafe {
+                MemoryMapping::from_regions(
+                    vec![
+                        MemoryRegion::new(bytes_of_slice(&raw_descs), 0x100000000),
+                        MemoryRegion::new(bytes_of_slice_mut(&mut out_padded), 0x200000000),
+                        MemoryRegion::new(bytes_of_slice(&input_padded), 0x300000000),
+                    ],
+                    &config,
+                    SBPFVersion::V3,
+                )
+                .unwrap()
+            };
+            invoke_context
+                .memory_contexts
+                .mock_set_mapping_abi_v1(memory_mapping);
+            invoke_context.mock_set_remaining(500);
+            let err =
+                SyscallShake256::rust(&mut invoke_context, 0x100000001, 1, 0x200000001, 32, 0)
+                    .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<MemoryTranslationError>().unwrap(),
+                &MemoryTranslationError::UnalignedPointer
+            );
+        }
+
+        // ABI::V0 accepts unaligned vals_addr (+1), odd out_addr (+1), odd input_addr (+1).
+        {
+            prepare_mockup!(invoke_context, program_id, bpf_loader_deprecated::id());
+            let memory_mapping = unsafe {
+                MemoryMapping::from_regions(
+                    vec![
+                        MemoryRegion::new(bytes_of_slice(&raw_descs), 0x100000000),
+                        MemoryRegion::new(bytes_of_slice_mut(&mut out_padded), 0x200000000),
+                        MemoryRegion::new(bytes_of_slice(&input_padded), 0x300000000),
+                    ],
+                    &config,
+                    SBPFVersion::V3,
+                )
+                .unwrap()
+            };
+            invoke_context
+                .memory_contexts
+                .mock_set_mapping_abi_v1(memory_mapping);
+            invoke_context.mock_set_remaining(500);
+            SyscallShake256::rust(&mut invoke_context, 0x100000001, 1, 0x200000001, 32, 0).unwrap();
+            let (expected, _) = run_shake256_slices(&[payload], 32, 500).unwrap();
+            assert_eq!(&out_padded[1..33], expected.as_slice());
+        }
+
+        // ABI::V1 accepts aligned vals_addr with odd out_addr (+1) and odd input_addr (+1).
+        {
+            prepare_mockup!(invoke_context, program_id, bpf_loader::id());
+            let aligned_descs = [desc];
+            let memory_mapping = unsafe {
+                MemoryMapping::from_regions(
+                    vec![
+                        MemoryRegion::new(bytes_of_slice(&aligned_descs), 0x100000000),
+                        MemoryRegion::new(bytes_of_slice_mut(&mut out_padded), 0x200000000),
+                        MemoryRegion::new(bytes_of_slice(&input_padded), 0x300000000),
+                    ],
+                    &config,
+                    SBPFVersion::V3,
+                )
+                .unwrap()
+            };
+            invoke_context
+                .memory_contexts
+                .mock_set_mapping_abi_v1(memory_mapping);
+            invoke_context.mock_set_remaining(500);
+            SyscallShake256::rust(&mut invoke_context, 0x100000000, 1, 0x200000001, 32, 0).unwrap();
+        }
+
+        // Read-only out_addr, unmapped out_addr, address overflow, and slice len overflow all abort.
+        {
+            prepare_mockup!(invoke_context, program_id, bpf_loader::id());
+            let ro_out = [0u8; 32];
+            let overflow_desc = [MockSlice {
+                vm_addr: 0x300000000,
+                len: usize::MAX,
+            }];
+            let memory_mapping = unsafe {
+                MemoryMapping::from_regions(
+                    vec![
+                        MemoryRegion::new(bytes_of_slice(&overflow_desc), 0x100000000),
+                        MemoryRegion::new(bytes_of_slice(&ro_out), 0x200000000),
+                        MemoryRegion::new(bytes_of_slice(&input_padded), 0x300000000),
+                    ],
+                    &config,
+                    SBPFVersion::V3,
+                )
+                .unwrap()
+            };
+            invoke_context
+                .memory_contexts
+                .mock_set_mapping_abi_v1(memory_mapping);
+            invoke_context.mock_set_remaining(10_000);
+
+            // Read-only output buffer fails.
+            assert!(SyscallShake256::rust(&mut invoke_context, 0x100000000, 0, 0x200000000, 32, 0).is_err());
+            // Unmapped output buffer fails.
+            assert!(SyscallShake256::rust(&mut invoke_context, 0x100000000, 0, 0x900000000, 32, 0).is_err());
+            // Overflowing output address fails.
+            assert!(SyscallShake256::rust(&mut invoke_context, 0x100000000, 0, u64::MAX - 8, 32, 0).is_err());
+            // Overflowing slice length fails.
+            let mut rw_buf = [0u8; 32];
+            let memory_mapping2 = unsafe {
+                MemoryMapping::from_regions(
+                    vec![
+                        MemoryRegion::new(bytes_of_slice(&overflow_desc), 0x100000000),
+                        MemoryRegion::new(bytes_of_slice_mut(&mut rw_buf), 0x200000000),
+                    ],
+                    &config,
+                    SBPFVersion::V3,
+                )
+                .unwrap()
+            };
+            invoke_context
+                .memory_contexts
+                .mock_set_mapping_abi_v1(memory_mapping2);
+            assert!(SyscallShake256::rust(&mut invoke_context, 0x100000000, 1, 0x200000000, 32, 0).is_err());
+        }
+    }
+
+    #[test]
+    fn test_syscall_shake256_cu_exhaustion_dos_safety() {
+        let config = Config::default();
+        prepare_mockup!(invoke_context, program_id, bpf_loader::id());
+
+        let msg = vec![0x42u8; 200]; // slice cost = 100 CU
+        let slices = [MockSlice {
+            vm_addr: 0x300000000,
+            len: msg.len(),
+        }];
+        let mut out_buf = [0xCCu8; 1024]; // extra_blocks = 7 (910 CU) + 128 CU = 1038 CU
+        let total_cu = shake256_expected_cu(&[200], 1024); // 85 + 100 + 1038 = 1223 CU
+        assert_eq!(total_cu, 1223);
+
+        let memory_mapping = unsafe {
+            MemoryMapping::from_regions(
+                vec![
+                    MemoryRegion::new(bytes_of_slice(&slices), 0x100000000),
+                    MemoryRegion::new(bytes_of_slice_mut(&mut out_buf), 0x200000000),
+                    MemoryRegion::new(bytes_of_slice(&msg), 0x300000000),
+                ],
+                &config,
+                SBPFVersion::V3,
+            )
+            .unwrap()
+        };
+        invoke_context
+            .memory_contexts
+            .mock_set_mapping_abi_v1(memory_mapping);
+
+        // Fail at base cost, absorb cost, and squeeze cost (total_cu - 1): out_buf must stay 0xCC.
+        for budget in [84u64, 85 + 99, total_cu - 1] {
+            invoke_context.mock_set_remaining(budget);
+            let err =
+                SyscallShake256::rust(&mut invoke_context, 0x100000000, 1, 0x200000000, 1024, 0)
+                    .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<InstructionError>().unwrap(),
+                &InstructionError::ComputationalBudgetExceeded
+            );
+            assert!(out_buf.iter().all(|&b| b == 0xCC));
+        }
+
+        // Exact budget succeeds with 0 remaining CU.
+        invoke_context.mock_set_remaining(total_cu);
+        SyscallShake256::rust(&mut invoke_context, 0x100000000, 1, 0x200000000, 1024, 0).unwrap();
+        assert_eq!(invoke_context.get_remaining(), 0);
+        assert!(out_buf.iter().any(|&b| b != 0xCC));
+    }
+
+    #[test]
+    fn test_syscall_shake256_feature_gate() {
+        let compute_budget = SVMTransactionExecutionBudget::default();
+
+        let mut feature_set = SVMFeatureSet::all_enabled();
+        feature_set.enable_shake256_syscall = false;
+        let env_off = create_program_runtime_environment(
+            &feature_set,
+            &compute_budget,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(
+            env_off
+                .get_function_registry()
+                .lookup_by_name(b"sol_shake256")
+                .is_none()
+        );
+
+        feature_set.enable_shake256_syscall = true;
+        let env_on = create_program_runtime_environment(
+            &feature_set,
+            &compute_budget,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(
+            env_on
+                .get_function_registry()
+                .lookup_by_name(b"sol_shake256")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn test_syscall_shake256_pq_call_patterns() {
+        use sha3::digest::{ExtendableOutput, Update, XofReader};
+
+        let check_pq = |slices: &[&[u8]], out_len: usize, expected_cu: u64| {
+            let (out, rem) = run_shake256_slices(slices, out_len, expected_cu).unwrap();
+            assert_eq!(rem, 0);
+            let mut expected = vec![0u8; out_len];
+            let mut hasher = sha3::Shake256::default();
+            for s in slices {
+                hasher.update(s);
+            }
+            hasher.finalize_xof().read(&mut expected);
+            assert_eq!(out, expected);
+        };
+
+        let r16 = [0x11u8; 16];
+        let pk_seed = [0x22u8; 16];
+        let pk_root = [0x33u8; 16];
+        let msg32 = [0x44u8; 32];
+        let msg1260 = [0x55u8; 1260];
+        let adrs32 = [0x66u8; 32];
+        let node16 = [0x77u8; 16];
+        let wots_chain = [0x88u8; 35 * 16];
+
+        // SLH-DSA-SHAKE-128s: H_msg, PRF, F, H, T_l
+        check_pq(&[&r16, &pk_seed, &pk_root, &msg32], 30, 85 + 10 + 10 + 10 + 16 + 3);
+        check_pq(&[&pk_seed, &adrs32], 16, 85 + 10 + 16 + 2);
+        check_pq(&[&pk_seed, &adrs32, &node16], 16, 85 + 10 + 16 + 10 + 2);
+        check_pq(&[&pk_seed, &adrs32, &node16, &node16], 16, 85 + 10 + 16 + 10 + 10 + 2);
+        check_pq(&[&pk_seed, &adrs32, &wots_chain], 16, 85 + 10 + 16 + 280 + 2);
+
+        // ML-DSA-44/65/87: tr = SHAKE256(pk, 64), mu = SHAKE256(tr || M', 64), SampleInBall
+        let pk44 = vec![0x99u8; 1312];
+        let pk65 = vec![0x9au8; 1952];
+        let pk87 = vec![0x9bu8; 2592];
+        check_pq(&[&pk44], 64, 749);
+        check_pq(&[&pk65], 64, 1069);
+        check_pq(&[&pk87], 64, 1389);
+        let tr64 = [0xaau8; 64];
+        check_pq(&[&tr64, &msg32], 64, 85 + 32 + 16 + 8);
+        check_pq(&[&msg32], 136, 85 + 16 + 17);
+        check_pq(&[&msg32], 272, 85 + 16 + 130 + 34);
+
+        // Falcon-512 / FN-DSA: HashToPoint (40B nonce + msg -> 1024B / 1224B / 1496B)
+        let nonce40 = [0xbbu8; 40];
+        check_pq(&[&nonce40, &msg32], 1024, 85 + 20 + 16 + 7 * 130 + 128);
+        check_pq(&[&nonce40, &msg32], 1224, 85 + 20 + 16 + 8 * 130 + 153);
+        check_pq(&[&nonce40, &msg1260], 1496, 85 + 20 + 630 + 10 * 130 + 187);
+
+        // MAYO-2: M_digest (msg -> 32B) and target derivation (M_digest || salt24 -> 32B)
+        let salt24 = [0xccu8; 24];
+        check_pq(&[&msg32], 32, 85 + 16 + 4);
+        check_pq(&[&msg1260], 32, 85 + 630 + 4);
+        check_pq(&[&msg32, &salt24], 32, 85 + 16 + 12 + 4);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_shake256_cu_calibration() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn median_ns(rounds: usize, iters: usize, mut f: impl FnMut()) -> (f64, f64, f64) {
+            // Warmup
+            for _ in 0..200 {
+                f();
+            }
+            let mut samples = Vec::with_capacity(rounds);
+            for _ in 0..rounds {
+                let start = Instant::now();
+                for _ in 0..iters {
+                    f();
+                }
+                let ns = start.elapsed().as_nanos() as f64 / iters as f64;
+                samples.push(ns);
+            }
+            samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            (samples[samples.len() / 2], samples[0], samples[samples.len() - 1])
+        }
+
+        fn bench_hash_syscall<F>(
+            in_len: usize,
+            out_len: usize,
+            iters: usize,
+            mut call: F,
+        ) -> (f64, u64)
+        where
+            F: FnMut(&mut InvokeContext<'_, '_>, u64, u64, u64, u64),
+        {
+            let config = Config::default();
+            prepare_mockup!(invoke_context, program_id, bpf_loader::id());
+            let input: Vec<u8> = (0..in_len).map(|i| (i.wrapping_mul(17) & 0xff) as u8).collect();
+            let slices = if in_len == 0 {
+                vec![]
+            } else {
+                vec![MockSlice {
+                    vm_addr: 0x300000000,
+                    len: in_len,
+                }]
+            };
+            let mut out_buf = vec![0u8; out_len.max(64)];
+            let mut regions = vec![MemoryRegion::new(bytes_of_slice_mut(&mut out_buf), 0x200000000)];
+            if !slices.is_empty() {
+                regions.push(MemoryRegion::new(bytes_of_slice(&slices), 0x100000000));
+                regions.push(MemoryRegion::new(bytes_of_slice(&input), 0x300000000));
+            }
+            let memory_mapping = unsafe {
+                MemoryMapping::from_regions(regions, &config, SBPFVersion::V3).unwrap()
+            };
+            invoke_context
+                .memory_contexts
+                .mock_set_mapping_abi_v1(memory_mapping);
+
+            // Measure exact CU once
+            let budget = 10_000_000u64;
+            invoke_context.mock_set_remaining(budget);
+            call(&mut invoke_context, 0x100000000, slices.len() as u64, 0x200000000, out_len as u64);
+            let cu = budget - invoke_context.get_remaining();
+
+            let (med_ns, _, _) = median_ns(7, iters, || {
+                invoke_context.mock_set_remaining(budget);
+                call(
+                    &mut invoke_context,
+                    0x100000000,
+                    slices.len() as u64,
+                    0x200000000,
+                    out_len as u64,
+                );
+                black_box(out_buf[0]);
+            });
+            (med_ns, cu)
+        }
+
+        println!("\n=== TABLE 1: ABSORB SCALING (out_len = 32 B) ===");
+        println!("in_len | shake256_ns | shake256_cu | shake_ns/cu | keccak_ns | keccak_cu | kecc_ns/cu | sha256_ns | sha256_cu | sha256_ns/cu | sha512_ns | sha512_cu | blake3_ns | blake3_cu");
+        for &in_len in &[0usize, 32, 64, 135, 136, 137, 272, 1024, 1312, 4096, 16384] {
+            let iters = if in_len >= 4096 { 2_000 } else { 15_000 };
+            let (sh_ns, sh_cu) = bench_hash_syscall(in_len, 32, iters, |ic, va, vl, oa, ol| {
+                SyscallShake256::rust(ic, va, vl, oa, ol, 0).unwrap();
+            });
+            let (ke_ns, ke_cu) = bench_hash_syscall(in_len, 32, iters, |ic, va, vl, oa, _| {
+                SyscallHash::<Keccak256Hasher>::rust(ic, va, vl, oa, 0, 0).unwrap();
+            });
+            let (s2_ns, s2_cu) = bench_hash_syscall(in_len, 32, iters, |ic, va, vl, oa, _| {
+                SyscallHash::<Sha256Hasher>::rust(ic, va, vl, oa, 0, 0).unwrap();
+            });
+            let (s5_ns, s5_cu) = bench_hash_syscall(in_len, 64, iters, |ic, va, vl, oa, _| {
+                SyscallHash::<Sha512Hasher>::rust(ic, va, vl, oa, 0, 0).unwrap();
+            });
+            let (b3_ns, b3_cu) = bench_hash_syscall(in_len, 32, iters, |ic, va, vl, oa, _| {
+                SyscallHash::<Blake3Hasher>::rust(ic, va, vl, oa, 0, 0).unwrap();
+            });
+            println!(
+                "{:6} | {:11.1} | {:11} | {:11.3} | {:9.1} | {:9} | {:10.3} | {:9.1} | {:9} | {:12.3} | {:9.1} | {:9} | {:9.1} | {:9}",
+                in_len,
+                sh_ns,
+                sh_cu,
+                sh_ns / sh_cu as f64,
+                ke_ns,
+                ke_cu,
+                ke_ns / ke_cu as f64,
+                s2_ns,
+                s2_cu,
+                s2_ns / s2_cu as f64,
+                s5_ns,
+                s5_cu,
+                b3_ns,
+                b3_cu,
+            );
+        }
+
+        println!("\n=== TABLE 2: SQUEEZE SCALING & DoS CHECK (in_len = 0 B) ===");
+        println!("out_len | perms | shake256_ns | shake256_cu | ns/cu | ns/perm | raw_sha3_ns");
+        for &out_len in &[0usize, 1, 32, 64, 136, 137, 272, 512, 1024, 1224, 1496, 4096, 16384, 65536] {
+            let iters = if out_len >= 16384 { 500 } else if out_len >= 1024 { 4_000 } else { 15_000 };
+            let (sh_ns, sh_cu) = bench_hash_syscall(0, out_len, iters, |ic, va, vl, oa, ol| {
+                SyscallShake256::rust(ic, va, vl, oa, ol, 0).unwrap();
+            });
+            let mut raw_out = vec![0u8; out_len];
+            let (raw_ns, _, _) = median_ns(7, iters, || {
+                use sha3::digest::{ExtendableOutput, XofReader};
+                let hasher = sha3::Shake256::default();
+                hasher.finalize_xof().read(&mut raw_out);
+                black_box(raw_out.first().copied().unwrap_or(0));
+            });
+            let perms = if out_len == 0 { 1 } else { 1 + (out_len - 1) / 136 };
+            println!(
+                "{:7} | {:5} | {:11.1} | {:11} | {:5.3} | {:7.1} | {:11.1}",
+                out_len,
+                perms,
+                sh_ns,
+                sh_cu,
+                sh_ns / sh_cu as f64,
+                sh_ns / perms as f64,
+                raw_ns,
+            );
+        }
+
+        println!("\n=== TABLE 3: ADVERSARIAL MAX-SLICES CHECK (20,000 slices) ===");
+        for slice_byte_len in [0usize, 1usize] {
+            let config = Config::default();
+            prepare_mockup!(invoke_context, program_id, bpf_loader::id());
+            let n = 20_000usize;
+            let data = vec![0x7au8; n.max(1)];
+            let mock_slices: Vec<MockSlice> = (0..n)
+                .map(|i| MockSlice {
+                    vm_addr: 0x300000000 + i as u64,
+                    len: slice_byte_len,
+                })
+                .collect();
+            let mut out_buf = [0u8; 32];
+            let memory_mapping = unsafe {
+                MemoryMapping::from_regions(
+                    vec![
+                        MemoryRegion::new(bytes_of_slice(&mock_slices), 0x100000000),
+                        MemoryRegion::new(bytes_of_slice_mut(&mut out_buf), 0x200000000),
+                        MemoryRegion::new(bytes_of_slice(&data), 0x300000000),
+                    ],
+                    &config,
+                    SBPFVersion::V3,
+                )
+                .unwrap()
+            };
+            invoke_context
+                .memory_contexts
+                .mock_set_mapping_abi_v1(memory_mapping);
+            let budget = 10_000_000u64;
+            invoke_context.mock_set_remaining(budget);
+            SyscallShake256::rust(&mut invoke_context, 0x100000000, n as u64, 0x200000000, 32, 0).unwrap();
+            let cu = budget - invoke_context.get_remaining();
+            let (med_ns, _, _) = median_ns(5, 200, || {
+                invoke_context.mock_set_remaining(budget);
+                SyscallShake256::rust(&mut invoke_context, 0x100000000, n as u64, 0x200000000, 32, 0).unwrap();
+                black_box(out_buf[0]);
+            });
+            println!(
+                "20000 x {}B slices | ns={:.1} | cu={} | ns/cu={:.3}",
+                slice_byte_len,
+                med_ns,
+                cu,
+                med_ns / cu as f64
+            );
+        }
+
+        println!("\n=== TABLE 4: LIVE PQ WORKLOAD SHAKE256 BUDGETS (Agave SyscallShake256) ===");
+        let bench_pq_case = |label: &str, calls: &[(usize, usize, usize)], iters: usize| {
+            let mut total_ns = 0.0f64;
+            let mut total_cu = 0u64;
+            let mut total_calls = 0usize;
+            for &(in_len, out_len, count) in calls {
+                let (ns, cu) = bench_hash_syscall(in_len, out_len, iters, |ic, va, vl, oa, ol| {
+                    SyscallShake256::rust(ic, va, vl, oa, ol, 0).unwrap();
+                });
+                total_ns += ns * count as f64;
+                total_cu += cu * count as u64;
+                total_calls += count;
+            }
+            println!(
+                "{:42} | calls={:4} | total_us={:7.2} | total_cu={:7} | ns/cu={:.3}",
+                label,
+                total_calls,
+                total_ns / 1000.0,
+                total_cu,
+                total_ns / total_cu as f64
+            );
+        };
+
+        // Falcon-512 HashToPoint (40B nonce + msg -> 1224B mean / 1496B p99.9)
+        bench_pq_case("Falcon-512 (32B msg, 1224B XOF)", &[(72, 1224, 1)], 5_000);
+        bench_pq_case("Falcon-512 (1260B msg, 1224B XOF)", &[(1300, 1224, 1)], 5_000);
+        bench_pq_case("Falcon-512 (32B msg, 1496B XOF)", &[(72, 1496, 1)], 5_000);
+
+        // ML-DSA-44 (prepared PK: mu 98B->64B, SampleInBall 32B->136B, c_tilde' 832B->32B)
+        bench_pq_case(
+            "ML-DSA-44 prepared PK (32B msg)",
+            &[(98, 64, 1), (32, 136, 1), (832, 32, 1)],
+            5_000,
+        );
+        bench_pq_case(
+            "ML-DSA-44 prepared PK (1260B msg)",
+            &[(1326, 64, 1), (32, 136, 1), (832, 32, 1)],
+            5_000,
+        );
+        bench_pq_case(
+            "ML-DSA-44 runtime PK (+tr 1312B->64B)",
+            &[(1312, 64, 1), (98, 64, 1), (32, 136, 1), (832, 32, 1)],
+            5_000,
+        );
+        bench_pq_case(
+            "ML-DSA-65 runtime PK (+tr 1952B->64B)",
+            &[(1952, 64, 1), (98, 64, 1), (48, 272, 1), (1088, 48, 1)],
+            5_000,
+        );
+        bench_pq_case(
+            "ML-DSA-87 runtime PK (+tr 2592B->64B)",
+            &[(2592, 64, 1), (98, 64, 1), (64, 272, 1), (1344, 64, 1)],
+            5_000,
+        );
+
+        // MAYO-2 (M_digest msg->32B + target 56B->32B)
+        bench_pq_case("MAYO-2 (32B msg)", &[(32, 32, 1), (56, 32, 1)], 5_000);
+        bench_pq_case("MAYO-2 (1260B msg)", &[(1260, 32, 1), (56, 32, 1)], 5_000);
+
+        // SLH-DSA-SHAKE-128s (2,092 calls: 1 H_msg 82->30, 14 FORS leaf 64->16, 168 FORS H 80->16,
+        // 1 FORS T_k 272->16, 1837 avg WOTS+ F 64->16, 7 WOTS+ T_l 608->16, 63 HT H 80->16, 1 extra)
+        bench_pq_case(
+            "SLH-DSA-SHAKE-128s (2,092 calls, avg)",
+            &[
+                (82, 30, 1),
+                (64, 16, 1852),
+                (80, 16, 231),
+                (272, 16, 1),
+                (608, 16, 7),
+            ],
+            5_000,
         );
     }
 
