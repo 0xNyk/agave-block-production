@@ -2905,11 +2905,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallShake256 {
 
             for val in vals.iter() {
                 let bytes = translate_vm_slice(val, memory_mapping, abi)?;
-                let cost = mem_op_base_cost.max(
-                    sha256_byte_cost.saturating_mul(
-                        val.len().checked_div(2).expect("div by non-zero literal"),
-                    ),
-                );
+                let cost = mem_op_base_cost.max(sha256_byte_cost.saturating_mul(val.len()));
                 invoke_context
                     .transaction_context
                     .compute_meter
@@ -9525,7 +9521,7 @@ mod tests {
     fn shake256_expected_cu(slice_lens: &[u64], out_len: u64) -> u64 {
         let mut cu = 85u64;
         for &len in slice_lens {
-            cu = cu.saturating_add(10u64.max(len / 2));
+            cu = cu.saturating_add(10u64.max(len));
         }
         let extra_squeeze_blocks = out_len.saturating_sub(1) / SHAKE256_RATE;
         cu.saturating_add(extra_squeeze_blocks * 130 + out_len / 8)
@@ -10078,14 +10074,14 @@ mod tests {
         let config = Config::default();
         prepare_mockup!(invoke_context, program_id, bpf_loader::id());
 
-        let msg = vec![0x42u8; 200]; // slice cost = 100 CU
+        let msg = vec![0x42u8; 200]; // slice cost = 200 CU
         let slices = [MockSlice {
             vm_addr: 0x300000000,
             len: msg.len(),
         }];
         let mut out_buf = [0xCCu8; 1024]; // extra_blocks = 7 (910 CU) + 128 CU = 1038 CU
-        let total_cu = shake256_expected_cu(&[200], 1024); // 85 + 100 + 1038 = 1223 CU
-        assert_eq!(total_cu, 1223);
+        let total_cu = shake256_expected_cu(&[200], 1024); // 85 + 200 + 1038 = 1323 CU
+        assert_eq!(total_cu, 1323);
 
         let memory_mapping = unsafe {
             MemoryMapping::from_regions(
@@ -10104,7 +10100,7 @@ mod tests {
             .mock_set_mapping_abi_v1(memory_mapping);
 
         // Fail at base cost, absorb cost, and squeeze cost (total_cu - 1): out_buf must stay 0xCC.
-        for budget in [84u64, 85 + 99, total_cu - 1] {
+        for budget in [84u64, 85 + 199, total_cu - 1] {
             invoke_context.mock_set_remaining(budget);
             let err =
                 SyscallShake256::rust(&mut invoke_context, 0x100000000, 1, 0x200000000, 1024, 0)
@@ -10185,35 +10181,41 @@ mod tests {
         let wots_chain = [0x88u8; 35 * 16];
 
         // SLH-DSA-SHAKE-128s: H_msg, PRF, F, H, T_l
-        check_pq(&[&r16, &pk_seed, &pk_root, &msg32], 30, 85 + 10 + 10 + 10 + 16 + 3);
-        check_pq(&[&pk_seed, &adrs32], 16, 85 + 10 + 16 + 2);
-        check_pq(&[&pk_seed, &adrs32, &node16], 16, 85 + 10 + 16 + 10 + 2);
-        check_pq(&[&pk_seed, &adrs32, &node16, &node16], 16, 85 + 10 + 16 + 10 + 10 + 2);
-        check_pq(&[&pk_seed, &adrs32, &wots_chain], 16, 85 + 10 + 16 + 280 + 2);
+        check_pq(&[&r16, &pk_seed, &pk_root, &msg32], 30, 85 + 16 + 16 + 16 + 32 + 3);
+        check_pq(&[&pk_seed, &adrs32], 16, 85 + 16 + 32 + 2);
+        check_pq(&[&pk_seed, &adrs32, &node16], 16, 85 + 16 + 32 + 16 + 2);
+        check_pq(&[&pk_seed, &adrs32, &node16, &node16], 16, 85 + 16 + 32 + 16 + 16 + 2);
+        check_pq(&[&pk_seed, &adrs32, &wots_chain], 16, 85 + 16 + 32 + 560 + 2);
 
         // ML-DSA-44/65/87: tr = SHAKE256(pk, 64), mu = SHAKE256(tr || M', 64), SampleInBall
         let pk44 = vec![0x99u8; 1312];
         let pk65 = vec![0x9au8; 1952];
         let pk87 = vec![0x9bu8; 2592];
-        check_pq(&[&pk44], 64, 749);
-        check_pq(&[&pk65], 64, 1069);
-        check_pq(&[&pk87], 64, 1389);
+        check_pq(&[&pk44], 64, 1405);
+        check_pq(&[&pk65], 64, 2045);
+        check_pq(&[&pk87], 64, 2685);
         let tr64 = [0xaau8; 64];
-        check_pq(&[&tr64, &msg32], 64, 85 + 32 + 16 + 8);
-        check_pq(&[&msg32], 136, 85 + 16 + 17);
-        check_pq(&[&msg32], 272, 85 + 16 + 130 + 34);
+        check_pq(&[&tr64, &msg32], 64, 85 + 64 + 32 + 8);
+        check_pq(&[&msg32], 136, 85 + 32 + 17);
+        check_pq(&[&msg32], 272, 85 + 32 + 130 + 34);
 
         // Falcon-512 / FN-DSA: HashToPoint (40B nonce + msg -> 1024B / 1224B / 1496B)
         let nonce40 = [0xbbu8; 40];
-        check_pq(&[&nonce40, &msg32], 1024, 85 + 20 + 16 + 7 * 130 + 128);
-        check_pq(&[&nonce40, &msg32], 1224, 85 + 20 + 16 + 8 * 130 + 153);
-        check_pq(&[&nonce40, &msg1260], 1496, 85 + 20 + 630 + 10 * 130 + 187);
+        check_pq(&[&nonce40, &msg32], 1024, 85 + 40 + 32 + 7 * 130 + 128);
+        check_pq(&[&nonce40, &msg32], 1224, 85 + 40 + 32 + 8 * 130 + 153);
+        check_pq(&[&nonce40, &msg1260], 1496, 85 + 40 + 1260 + 10 * 130 + 187);
 
         // MAYO-2: M_digest (msg -> 32B) and target derivation (M_digest || salt24 -> 32B)
         let salt24 = [0xccu8; 24];
-        check_pq(&[&msg32], 32, 85 + 16 + 4);
-        check_pq(&[&msg1260], 32, 85 + 630 + 4);
-        check_pq(&[&msg32, &salt24], 32, 85 + 16 + 12 + 4);
+        check_pq(&[&msg32], 32, 85 + 32 + 4);
+        check_pq(&[&msg1260], 32, 85 + 1260 + 4);
+        check_pq(&[&msg32, &salt24], 32, 85 + 32 + 24 + 4);
+
+        // Large transaction digests (4,096 B v1 tx and 12,288 B SIMD-0784 tx -> 64 B mu)
+        let tx4k = vec![0xddu8; 4096];
+        let tx12k = vec![0xeeu8; 12288];
+        check_pq(&[&tx4k], 64, 4189);
+        check_pq(&[&tx12k], 64, 12381);
     }
 
     #[test]
