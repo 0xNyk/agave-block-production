@@ -64,6 +64,7 @@ pub struct FeatureSnapshot {
     pub vote_account_initialize_v2: bool,
     pub direct_account_pointers_in_program_input: bool,
     pub enable_sha512_syscall: bool,
+    pub enable_shake256_syscall: bool,
     pub relax_fee_payer_constraint: bool,
     pub remove_inactive_stakes: bool,
     pub loader_v3_set_program_data_to_elf_length: bool,
@@ -165,6 +166,7 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
                 &direct_account_pointers_in_program_input::ID,
             ),
             enable_sha512_syscall: is_active(&enable_sha512_syscall::ID),
+            enable_shake256_syscall: is_active(&enable_shake256_syscall::ID),
             relax_fee_payer_constraint: is_active(&relax_fee_payer_constraint::ID),
             remove_inactive_stakes: is_active(&remove_inactive_stakes::ID),
             loader_v3_set_program_data_to_elf_length: is_active(
@@ -340,6 +342,7 @@ impl FeatureSet {
             direct_account_pointers_in_program_input: snapshot
                 .direct_account_pointers_in_program_input,
             enable_sha512_syscall: snapshot.enable_sha512_syscall,
+            enable_shake256_syscall: snapshot.enable_shake256_syscall,
             relax_fee_payer_constraint: snapshot.relax_fee_payer_constraint,
             loader_v3_set_program_data_to_elf_length: snapshot
                 .loader_v3_set_program_data_to_elf_length,
@@ -408,6 +411,7 @@ impl FeatureSet {
             vote_account_initialize_v2,
             direct_account_pointers_in_program_input,
             enable_sha512_syscall,
+            enable_shake256_syscall,
             relax_fee_payer_constraint,
             loader_v3_set_program_data_to_elf_length,
             early_instruction_trace_overflow_detection,
@@ -1523,6 +1527,11 @@ pub mod upgrade_bpf_stake_program_to_v5 {
 
 pub mod enable_sha512_syscall {
     solana_pubkey::declare_id!("s512oDwgx8hjMnaQjXfqqrZroVj4HvC6TkN3iSSWXCh");
+}
+
+// Placeholder feature gate ID; replace with assigned feature key upon SIMD-0788 acceptance.
+pub mod enable_shake256_syscall {
+    solana_pubkey::declare_id!("3QThEnMyrP3NzGkV39JqBrjYUqNJp9vAqsrkBvxwHRqh");
 }
 
 pub mod relax_post_exec_min_balance_check {
@@ -2707,6 +2716,7 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
             "SIMD-0431: Loader V3 minimum extend program size",
         ),
         (enable_sha512_syscall::id(), "SIMD-0512: SHA512 Syscall"),
+        (enable_shake256_syscall::id(), "SIMD-0788: SHAKE256 Syscall"),
         (
             relax_post_exec_min_balance_check::id(),
             "SIMD-0392: Relaxation of post-execution min_balance check",

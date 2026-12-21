@@ -321,6 +321,7 @@ pub fn create_program_runtime_environment(
     let enable_big_mod_exp_syscall = feature_set.enable_big_mod_exp_syscall;
     let blake3_syscall_enabled = feature_set.blake3_syscall_enabled;
     let enable_sha512_syscall = feature_set.enable_sha512_syscall;
+    let enable_shake256_syscall = feature_set.enable_shake256_syscall;
     let disable_fees_sysvar = feature_set.disable_fees_sysvar;
     let last_restart_slot_syscall_enabled = feature_set.last_restart_slot_sysvar;
     let enable_poseidon_syscall = feature_set.enable_poseidon_syscall;
@@ -398,6 +399,14 @@ pub fn create_program_runtime_environment(
         enable_sha512_syscall,
         "sol_sha512",
         SyscallHash::<Sha512Hasher>
+    )?;
+
+    // SHAKE256
+    register_feature_gated_function!(
+        result,
+        enable_shake256_syscall,
+        "sol_shake256",
+        SyscallShake256
     )?;
 
     // Elliptic Curve Operations
@@ -2741,6 +2750,120 @@ impl<H: HasherImpl> BuiltinFunctionDefinition<InvokeContext<'_, '_>> for Syscall
                 map(result_addr, std::mem::size_of::<H::Output>() as u64)?;
         );
         result.write_copy_of_slice(hasher.result().as_ref());
+        Ok(0)
+    }
+}
+
+
+/// SHAKE256 sponge rate in bytes: (1600 - 2 * 256) / 8 = 136 bytes.
+const SHAKE256_RATE: u64 = 136;
+
+/// Maximum SHAKE256 XOF output length in bytes (64 KiB).
+const SHAKE256_MAX_OUTPUT_LEN: u64 = 65_536;
+
+/// SHAKE256 XOF Syscall (SIMD-0788)
+pub struct SyscallShake256 {}
+impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallShake256 {
+    type Error = Error;
+    fn rust(
+        invoke_context: &mut InvokeContext<'_, '_>,
+        vals_addr: u64,
+        vals_len: u64,
+        out_addr: u64,
+        out_len: u64,
+        _arg5: u64,
+    ) -> Result<u64, Error> {
+        use sha3::digest::{ExtendableOutput, Update, XofReader};
+
+        let compute_budget = invoke_context.get_compute_budget();
+        let compute_cost = invoke_context.get_execution_cost();
+        let sha256_base_cost = compute_cost.sha256_base_cost;
+        let sha256_byte_cost = compute_cost.sha256_byte_cost;
+        let mem_op_base_cost = compute_cost.mem_op_base_cost;
+        let squeeze_block_cost = compute_cost.shake256_squeeze_block_cost;
+        let write_bytes_per_cu = compute_cost.shake256_write_bytes_per_cu;
+        let max_slices = compute_budget.sha256_max_slices;
+
+        // 1. Slice count check.
+        if vals_len > max_slices {
+            ic_msg!(
+                invoke_context,
+                "Shake256 Hashing {} sequences in one syscall is over the limit {}",
+                vals_len,
+                max_slices,
+            );
+            return Err(SyscallError::TooManySlices.into());
+        }
+
+        // 2. Output length check.
+        if out_len > SHAKE256_MAX_OUTPUT_LEN {
+            return Err(SyscallError::InvalidLength.into());
+        }
+
+        // 3. Base cost deduction.
+        invoke_context.consume_checked(sha256_base_cost)?;
+
+        // 4. Output buffer pre-translation (1-byte alignment; zero-length output must not dereference out).
+        let abi = invoke_context.abi();
+        if out_len > 0 {
+            translate_mut!(
+                invoke_context,
+                abi,
+                let _out: (&mut [MaybeUninit<u8>]) = map(out_addr, out_len)?;
+            );
+        }
+
+        // 5. Input slice translation, per-slice metering, and absorption.
+        let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
+        let mut hasher = sha3::Shake256::default();
+        if vals_len > 0 {
+            let vals = translate_slice::<VmSlice<u8>>(memory_mapping, vals_addr, vals_len, abi)?;
+
+            for val in vals.iter() {
+                let bytes = translate_vm_slice(val, memory_mapping, abi)?;
+                let cost = mem_op_base_cost.max(
+                    sha256_byte_cost.saturating_mul(
+                        val.len().checked_div(2).expect("div by non-zero literal"),
+                    ),
+                );
+                invoke_context
+                    .transaction_context
+                    .compute_meter
+                    .consume_checked(cost)?;
+                hasher.update(bytes);
+            }
+        }
+
+        // 6. Squeeze cost deduction before writing any output bytes.
+        let extra_squeeze_blocks = out_len
+            .saturating_sub(1)
+            .checked_div(SHAKE256_RATE)
+            .expect("div by non-zero literal");
+        let squeeze_cost = extra_squeeze_blocks
+            .saturating_mul(squeeze_block_cost)
+            .saturating_add(out_len.checked_div(write_bytes_per_cu).unwrap_or(u64::MAX));
+        invoke_context.consume_checked(squeeze_cost)?;
+
+        // 7. Finalize and squeeze directly into out using stack chunks (no heap allocation,
+        // and safe when input and output guest buffers overlap because all input is absorbed).
+        if out_len > 0 {
+            translate_mut!(
+                invoke_context,
+                abi,
+                let out: (&mut [MaybeUninit<u8>]) = map(out_addr, out_len)?;
+            );
+            let mut reader = hasher.finalize_xof();
+            let mut chunk = [0u8; SHAKE256_RATE as usize];
+            let mut offset = 0usize;
+            while offset < out.len() {
+                let n = (out.len() - offset).min(chunk.len());
+                reader.read(&mut chunk[..n]);
+                out[offset..offset + n].write_copy_of_slice(&chunk[..n]);
+                offset += n;
+            }
+        }
+
+        // 8. Return 0 on success.
         Ok(0)
     }
 }
@@ -9319,6 +9442,76 @@ mod tests {
         assert_matches!(
             result,
             Result::Err(error) if error.downcast_ref::<InstructionError>().unwrap() == &InstructionError::ComputationalBudgetExceeded
+        );
+    }
+
+
+    #[test]
+    fn test_syscall_shake256() {
+        let config = Config::default();
+        prepare_mockup!(invoke_context, program_id, bpf_loader::id());
+
+        let bytes1 = b"Gaggablaghblagh!";
+        let bytes2 = b"flurbos";
+
+        let mock_slice1 = MockSlice {
+            vm_addr: 0x300000000,
+            len: bytes1.len(),
+        };
+        let mock_slice2 = MockSlice {
+            vm_addr: 0x400000000,
+            len: bytes2.len(),
+        };
+        let bytes_to_hash = [mock_slice1, mock_slice2];
+        let mut out_buf = [0u8; 64];
+        let ro_len = bytes_to_hash.len() as u64;
+        let ro_va = 0x100000000;
+        let rw_va = 0x200000000;
+        let memory_mapping = unsafe {
+            MemoryMapping::from_regions(
+                vec![
+                    MemoryRegion::new(bytes_of_slice(&bytes_to_hash), ro_va),
+                    MemoryRegion::new(bytes_of_slice_mut(&mut out_buf), rw_va),
+                    MemoryRegion::new(&raw const *bytes1.as_slice(), bytes_to_hash[0].vm_addr),
+                    MemoryRegion::new(&raw const *bytes2.as_slice(), bytes_to_hash[1].vm_addr),
+                ],
+                &config,
+                SBPFVersion::V3,
+            )
+            .unwrap()
+        };
+        invoke_context
+            .memory_contexts
+            .mock_set_mapping_abi_v1(memory_mapping);
+        // 85 base + 10 slice1 + 10 slice2 + 64/8 write = 113 CU
+        invoke_context.mock_set_remaining(113);
+
+        let result =
+            SyscallShake256::rust(&mut invoke_context, ro_va, ro_len, rw_va, 64, 0);
+        result.unwrap();
+        assert_eq!(invoke_context.get_remaining(), 0);
+
+        // Verify against sha3::Shake256 reference
+        use sha3::digest::{ExtendableOutput, Update, XofReader};
+        let mut expected = [0u8; 64];
+        let mut hasher = sha3::Shake256::default();
+        hasher.update(bytes1);
+        hasher.update(bytes2);
+        hasher.finalize_xof().read(&mut expected);
+        assert_eq!(out_buf, expected);
+
+        // Exceeding SHAKE256_MAX_OUTPUT_LEN aborts with InvalidLength
+        let result = SyscallShake256::rust(
+            &mut invoke_context,
+            ro_va,
+            ro_len,
+            rw_va,
+            SHAKE256_MAX_OUTPUT_LEN + 1,
+            0,
+        );
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<SyscallError>().unwrap(),
+            &SyscallError::InvalidLength
         );
     }
 

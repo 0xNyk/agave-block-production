@@ -225,6 +225,10 @@ pub struct SVMTransactionExecutionCost {
     pub secp256r1_validate_cost: u64,
     /// Number of compute units consumed to decompress a secp256r1 point.
     pub secp256r1_decompress_cost: u64,
+    /// Number of compute units consumed per additional 136-byte SHAKE256 squeeze permutation.
+    pub shake256_squeeze_block_cost: u64,
+    /// Number of SHAKE256 output bytes written per compute unit.
+    pub shake256_write_bytes_per_cu: u64,
 }
 
 impl Default for SVMTransactionExecutionCost {
@@ -288,6 +292,8 @@ impl Default for SVMTransactionExecutionCost {
             secp256r1_msm_incremental_cost: 3_800,
             secp256r1_validate_cost: 20,
             secp256r1_decompress_cost: 610,
+            shake256_squeeze_block_cost: 130,
+            shake256_write_bytes_per_cu: 8,
         }
     }
 }

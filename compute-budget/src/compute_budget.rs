@@ -166,6 +166,10 @@ pub struct ComputeBudget {
     pub secp256r1_validate_cost: u64,
     /// Number of compute units to perform a secp256r1 point decompression.
     pub secp256r1_decompress_cost: u64,
+    /// Number of compute units consumed per additional 136-byte SHAKE256 squeeze permutation.
+    pub shake256_squeeze_block_cost: u64,
+    /// Number of SHAKE256 output bytes written per compute unit.
+    pub shake256_write_bytes_per_cu: u64,
 }
 
 #[cfg(feature = "dev-context-only-utils")]
@@ -257,6 +261,8 @@ impl ComputeBudget {
             secp256r1_msm_incremental_cost: cost.secp256r1_msm_incremental_cost,
             secp256r1_validate_cost: cost.secp256r1_validate_cost,
             secp256r1_decompress_cost: cost.secp256r1_decompress_cost,
+            shake256_squeeze_block_cost: cost.shake256_squeeze_block_cost,
+            shake256_write_bytes_per_cu: cost.shake256_write_bytes_per_cu,
         }
     }
 
@@ -333,6 +339,8 @@ impl ComputeBudget {
             secp256r1_msm_incremental_cost: self.secp256r1_msm_incremental_cost,
             secp256r1_validate_cost: self.secp256r1_validate_cost,
             secp256r1_decompress_cost: self.secp256r1_decompress_cost,
+            shake256_squeeze_block_cost: self.shake256_squeeze_block_cost,
+            shake256_write_bytes_per_cu: self.shake256_write_bytes_per_cu,
         }
     }
 
